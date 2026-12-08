@@ -1,0 +1,11 @@
+services:
+  browser-agents:
+    build: .
+    image: browser-agents
+    env_file:
+      - .env
+    ipc: host
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
