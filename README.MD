@@ -1,6 +1,6 @@
 # Minimal Browser Agent
 
-A small, framework-free browser agent for learning how they work. It drives headless Chromium with Playwright and uses a local Ollama model (default `hermes3:8b`) to decide what to do. The default task reads the top 5 Hacker News stories.
+A small, framework-free browser agent for learning how they work. It drives headless Chromium with Playwright and uses a local Ollama model (default `hermes3:8b`) to decide what to do. The default task reads the top 10 Hacker News stories.
 
 ## How it works
 
