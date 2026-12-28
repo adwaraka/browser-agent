@@ -50,7 +50,8 @@ Optional:
 |---|---|---|
 | `NUM_CTX` | `16384` | Context window passed to Ollama |
 | `MAX_STEPS` | `15` | Step limit before giving up |
-| `TASK` | Top 5 HN stories | Natural-language task for the agent |
+| `MAX_RESULTS` | `10` | Number of stories the default task asks for; longer result lists are cut to this length, including with a custom `TASK` |
+| `TASK` | Top `MAX_RESULTS` HN stories | Natural-language task for the agent |
 
 `OLLAMA_HOST` is the plain server address, with no `/v1`.
 

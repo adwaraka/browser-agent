@@ -16,11 +16,12 @@ OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://host.docker.internal:11434").rstr
 MODEL = os.getenv("OLLAMA_MODEL", "hermes3:8b")
 NUM_CTX = int(os.getenv("NUM_CTX", "16384"))
 MAX_STEPS = int(os.getenv("MAX_STEPS", "15"))
+MAX_RESULTS = int(os.getenv("MAX_RESULTS", "10"))
 
 TASK = os.getenv(
     "TASK",
-    "Go to https://news.ycombinator.com and find the top 10 stories in order. "
-    "Then call done with a JSON array of 10 objects, each with the keys "
+    f"Go to https://news.ycombinator.com and find the top {MAX_RESULTS} stories in order. "
+    f"Then call done with a JSON array of {MAX_RESULTS} objects, each with the keys "
     '"headline" and "link". Use each story\'s own title link, not its comments link.',
 )
 
@@ -305,6 +306,11 @@ async def main() -> None:
             parsed = None
     else:
         parsed = result
+
+    # The prompt asks for MAX_RESULTS items, but small models often overshoot, so enforce it here.
+    if isinstance(parsed, list) and len(parsed) > MAX_RESULTS:
+        print(f"Model returned {len(parsed)} items; keeping the first {MAX_RESULTS}.")
+        parsed = parsed[:MAX_RESULTS]
 
     # Grounding check: every link should appear in the last page snapshot the model saw.
     if isinstance(parsed, list):
