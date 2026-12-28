@@ -59,6 +59,14 @@ Optional:
 
 ## Run
 
+**Ollama must be running first**, with the model pulled (see [Prerequisites](#prerequisites)). To check:
+
+```bash
+curl http://localhost:11434/api/tags   # should list hermes3:8b
+```
+
+The agent also checks this at startup and tells you what to fix. Then:
+
 ```bash
 ./browse                                                      # default task: top Hacker News stories
 ./browse "Find the top 5 stories on https://lobste.rs" --max-results 5
@@ -122,7 +130,8 @@ Product Hunt, BleepingComputer, Phoronix, TLDR and Reddit refused the headless b
 
 ## Troubleshooting
 
-- **Connection refused:** make sure Ollama listens on `0.0.0.0:11434` and `OLLAMA_HOST` uses `host.docker.internal`.
+- **Model not found:** run `ollama pull` with the model name shown in the message.
+- **"Can't reach Ollama":** make sure Ollama listens on `0.0.0.0:11434` and `OLLAMA_HOST` uses `host.docker.internal`.
 - **"no usable tool call" repeating:** the model is not following the tool format. Try a model with better tool calling (e.g. `qwen2.5:7b`, `llama3.1:8b`).
 - **Hit `MAX_STEPS`:** the model is looping or lost. Read the per-step log, simplify the task, or use a larger model.
 - **Chromium crashes:** keep `ipc: host` (or `--ipc=host`) to avoid the small default `/dev/shm`.

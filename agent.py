@@ -167,6 +167,22 @@ async def act(page: Page, name: str, args: dict) -> str:
         return f"ERROR running {name} {json.dumps(args)}: {str(e)[:200]}"
 
 
+def check_ollama() -> None:
+    """Exit with a clear message if Ollama is unreachable or the model is not pulled."""
+    try:
+        r = httpx.post(f"{OLLAMA_HOST}/api/show", json={"model": MODEL}, timeout=10)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        sys.exit(
+            f"Can't reach Ollama at {OLLAMA_HOST} ({type(e).__name__}).\n"
+            "Start it with: OLLAMA_HOST=0.0.0.0:11434 ollama serve\n"
+            "If it is already running, check OLLAMA_HOST in .env."
+        )
+    if r.status_code == 404:
+        sys.exit(f"Ollama is running, but model {MODEL!r} was not found.\nRun: ollama pull {MODEL}")
+    if r.is_error:
+        sys.exit(f"Ollama at {OLLAMA_HOST} returned HTTP {r.status_code}: {r.text[:200]}")
+
+
 async def decide(client: httpx.AsyncClient, messages: list[dict]) -> dict:
     """Decide: ask the model for its next message (hopefully containing a tool call)."""
     r = await client.post(
@@ -487,5 +503,6 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     cli = parse_args()
+    check_ollama()
     ok = asyncio.run(main(cli.task or os.getenv("TASK"), cli.max_results, cli.max_steps))
     sys.exit(0 if ok else 1)
