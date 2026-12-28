@@ -22,16 +22,18 @@ MAX_STEPS = int(os.getenv("MAX_STEPS", "15"))
 MAX_RESULTS = int(os.getenv("MAX_RESULTS", "10"))
 
 DATA_DIR = "/data"
+MAX_HREF = 300  # longest URL shown in a snapshot; the link check compares up to this length
 
 DEFAULT_TASK = (
     "Go to https://news.ycombinator.com and find the top {n} stories in order. "
     "Then call done with a JSON array of {n} objects, each with the keys "
     '"headline" and "link". Use each story\'s own title link, not its comments link.'
 )
-# Added to custom tasks so the answer can be parsed and rendered.
+# Added to custom tasks so the answer can be parsed and rendered. It leaves out max_results,
+# which could contradict a number in the task ("top 5" vs "at most 10").
 FORMAT_HINT = (
-    "If the answer is a list, call done with a JSON array of at most {n} objects "
-    '(use the keys "headline" and "link" for links). Otherwise call done with plain text.'
+    "If the answer is a list of stories or pages, call done with a JSON array of objects, each with the keys "
+    '"headline" and "link", where link is the full URL shown in the snapshot. Otherwise call done with plain text.'
 )
 
 SYSTEM_PROMPT = (
@@ -120,7 +122,7 @@ SNAPSHOT_JS = """
     el.setAttribute('data-agent-id', n);
     const tag = el.tagName.toLowerCase();
     const label = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '')
-      .trim().replace(/\\s+/g, ' ').slice(0, 80);
+      .trim().replace(/\\s+/g, ' ').slice(0, 160);
     out.push({id: n, tag, type: el.type || '', label, href: tag === 'a' ? el.href : ''});
     if (n >= 150) break;
   }
@@ -135,7 +137,7 @@ async def observe(page: Page) -> str:
     lines = [f"URL: {page.url}", f"Title: {snap['title']}", "", "Visible text (start):", snap["text"], "", "Elements:"]
     for el in snap["elements"]:
         if el["tag"] == "a":
-            lines.append(f'[{el["id"]}] link "{el["label"]}" -> {el["href"][:120]}')
+            lines.append(f'[{el["id"]}] link "{el["label"]}" -> {el["href"][:MAX_HREF]}')
         elif el["tag"] in ("input", "textarea", "select"):
             lines.append(f'[{el["id"]}] {el["tag"]}({el["type"]}) "{el["label"]}"')
         else:
@@ -266,7 +268,7 @@ async def main(custom_task: str | None, max_results: int, max_steps: int) -> boo
     """Run the agent loop. Returns True if the model produced an answer."""
     is_default = not custom_task
     task = custom_task or DEFAULT_TASK.format(n=max_results)
-    prompt = task if is_default else f"{task}\n{FORMAT_HINT.format(n=max_results)}"
+    prompt = task if is_default else f"{task}\n{FORMAT_HINT}"
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": f"Task: {prompt}\n\nThe browser is currently on a blank page, so start with goto."},
@@ -363,35 +365,104 @@ def extract_stories(text: str) -> list[dict] | None:
     return found or None
 
 
+MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
+BARE_URL = re.compile(r"https?://[^\s<>\"')\]}]+")
+GENERIC_LABELS = {"link", "story link", "article link", "url", "source", "here", "article", "read more"}
+
+
+def extract_link_lines(text: str) -> list[dict] | None:
+    """Turn a text list with one link per line into stories.
+
+    Returns None if any line doesn't fit (apart from an intro ending in ":" or a closing "Done"),
+    so summaries and other prose are never dropped.
+    """
+    found = []
+    for line in filter(None, (ln.strip() for ln in text.splitlines())):
+        md, bare = MD_LINK.findall(line), BARE_URL.findall(line)
+        if len(bare) == 1:
+            if md:
+                label, url = md[0]
+                title = MD_LINK.sub("" if label.strip().lower() in GENERIC_LABELS else lambda m: m.group(1), line)
+            else:
+                url = bare[0].rstrip(".,;:!?")
+                title = line.replace(url, "").replace("()", "")
+            title = re.sub(r"^(\d+[.)]|[-*•])(\s+|$)", "", title.strip()).strip(" -–—:|")
+            title = re.sub(r"^(headline|title):\s*", "", title, flags=re.IGNORECASE)
+            found.append({"headline": title or url, "link": url})
+        elif bare or not (line.endswith(":") and not found or line.lower().rstrip(".") == "done"):
+            return None
+    return found or None
+
+
+def plain(text: str) -> str:
+    return re.sub(r"\W+", " ", text).strip().casefold()
+
+
+def lookup_stories(text: str, page_links: list[tuple[str, str]]) -> list[dict] | None:
+    """For a numbered or bulleted list without URLs, find each headline's link on the page.
+
+    Returns None unless every line is a list item (or intro/closing) and at least one matches.
+    """
+    found = []
+    for line in filter(None, (ln.strip() for ln in text.splitlines())):
+        m = re.match(r"(?:\d+[.)]|[-*•])\s+(.+)", line)
+        if m:
+            title = re.sub(r"^(headline|title):\s*", "", m.group(1).strip(' "*'), flags=re.IGNORECASE)
+            key = plain(title)
+            link = next((u for label, u in page_links if key and plain(label) == key), "")
+            found.append({"headline": title, "link": link})
+        elif not (line.endswith(":") and not found or line.lower().rstrip(".") == "done"):
+            return None
+    return found if any(i["link"] for i in found) else None
+
+
+def normalize(result, snapshot: str = ""):
+    """Turn the model's answer, whatever shape it came in, into structured data (None = just text)."""
+    data = result
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except json.JSONDecodeError:
+            pass
+    # A list of strings may hold one story per string, or every story in a single string.
+    is_text_list = isinstance(data, list) and data and all(isinstance(i, str) for i in data)
+    if isinstance(data, str) or is_text_list:
+        text = "\n".join(data) if is_text_list else data
+        # Join an item split over two lines: "[Link](url)" + "Headline: ...", or "Headline: ..." + "Link: url".
+        text = re.sub(r"(\[[^\]\n]*\blink\]\(\S+\))\s*\n\s*(?:headline|title):", r"\1", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*\n\s*(?:link|url):\s*(?=\S*https?://)", " - ", text, flags=re.IGNORECASE)
+        # URLs that hit the snapshot's length limit are incomplete, so leave them out.
+        links = [(t, u) for t, u in re.findall(r'^\[\d+\] link "(.*)" -> (\S+)$', snapshot, re.M) if t and len(u) < MAX_HREF]
+        stories = extract_stories(text) or extract_link_lines(text)
+        for story in stories or []:
+            if story["headline"] == story["link"]:  # link without a title: use the page's own
+                story["headline"] = next((t for t, u in links if u == story["link"]), story["link"])
+        return stories or lookup_stories(text, links) or (data if is_text_list else None)
+    return data
+
+
 def save_results(task: str, result, last_snapshot: str, max_results: int, is_default: bool) -> bool:
     """Parse, trim and check the answer, then write results.json and results.html."""
-    # The model may hand back a JSON string or an already-structured list/dict.
-    if isinstance(result, str):
-        try:
-            parsed = json.loads(result)
-        except json.JSONDecodeError:
-            parsed = extract_stories(result)
-    else:
-        parsed = result
+    parsed = normalize(result, last_snapshot)
 
-    # The prompt asks for max_results items, but small models often overshoot, so enforce it here.
+    # Small models often overshoot, so enforce the limit here.
     if isinstance(parsed, list) and len(parsed) > max_results:
         print(f"Model returned {len(parsed)} items; keeping the first {max_results}.")
         parsed = parsed[:max_results]
 
     # Grounding check: every link should appear in the last page snapshot the model saw.
     # Only the default task requires links; custom tasks may return items without them.
-    if isinstance(parsed, list):
+    if isinstance(parsed, list) and any(isinstance(i, dict) for i in parsed):
         for item in parsed:
             link = item.get("link") if isinstance(item, dict) else None
             if not link and not is_default:
                 continue
-            if not link or str(link)[:120] not in last_snapshot:
+            if not link or str(link)[:MAX_HREF] not in last_snapshot:
                 print(f"WARNING: not in last snapshot (possible hallucination): {item}")
 
-    elif parsed is None and isinstance(result, str):
-        for url in re.findall(r"https?://[^\s)>\]\"']+", result):
-            if url.rstrip(".,;:")[:120] not in last_snapshot:
+    else:
+        for url in BARE_URL.findall(str(result if parsed is None else parsed)):
+            if url.rstrip(".,;:!?")[:MAX_HREF] not in last_snapshot:
                 print(f"WARNING: not in last snapshot (possible hallucination): {url}")
 
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -429,7 +500,7 @@ def render_value(value) -> str:
     text = escape(str(value))
     if re.fullmatch(r"https?://\S+", str(value)):
         return f'<a href="{text}">{text}</a>'
-    return text
+    return linkify(str(value))
 
 
 def render_html(task: str, data) -> str:
@@ -468,7 +539,7 @@ def render_html(task: str, data) -> str:
 <style>
 :root {{ color-scheme: light dark; }}
 body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; overflow-wrap: anywhere; }}
-li {{ margin-bottom: .75rem; }}
+li {{ margin-bottom: .75rem; white-space: pre-line; }}
 small {{ opacity: .7; }}
 table {{ border-collapse: collapse; width: 100%; }}
 th, td {{ border: 1px solid #8886; padding: .5rem; text-align: left; vertical-align: top; }}

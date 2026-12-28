@@ -52,7 +52,7 @@ Optional:
 |---|---|---|
 | `NUM_CTX` | `16384` | Context window passed to Ollama |
 | `MAX_STEPS` | `15` | Step limit before giving up |
-| `MAX_RESULTS` | `10` | Number of stories the default task asks for; longer result lists are cut to this length, including with a custom `TASK` |
+| `MAX_RESULTS` | `10` | Number of stories the default task asks for. For a custom `TASK`, it only trims longer lists |
 | `TASK` | Top `MAX_RESULTS` HN stories | Natural-language task for the agent |
 
 `OLLAMA_HOST` is the plain server address, with no `/v1`.
@@ -108,16 +108,28 @@ The task goes to the model as written; no code interprets phrases like "top 5". 
 ./browse "Go to https://arstechnica.com and list the first 5 news stories in page order, using each story's own headline link" --max-results 5 --open
 ```
 
-- Set `--max-results` to match the number in the task. It is an upper limit, so the model may still return fewer.
+- **Put the number you want in the task.** `--max-results` (default 10) only trims extra items and isn't sent to the model for custom tasks. Raise it only when you ask for more than 10:
+  ```bash
+  ./browse "Find the top 15 stories on https://slashdot.org" --max-results 15
+  ```
 - On sites with discussion pages, such as Lobsters, add "use each story's title link, not its comments link".
 - Stick to one site per run. Only the latest page stays in context, and links are checked against a single page.
 
-Sites checked in December 2026 (page loading only, except Hacker News and Lobsters, which were run end to end):
+Known limits, mostly from using a small model:
+
+- It may return fewer stories than you asked for, or pick different ones or a different order from the page. Nothing checks that they are really the "top" stories.
+- It may choose a comments page instead of the article.
+- Its answer format varies. The code turns common formats into a list and looks up missing links on the page by headline; anything else is shown as text.
+
+A different model may do better; set `OLLAMA_MODEL` in `.env`.
+
+Sites checked in December 2026 (page loading only, except Hacker News, Lobsters and Slashdot, which were run end to end):
 
 | Site | Notes |
 |---|---|
 | `https://news.ycombinator.com` | Default task |
 | `https://lobste.rs` | Community tech links |
+| `https://slashdot.org` | Community tech news |
 | `https://arstechnica.com` | General tech news |
 | `https://www.theverge.com/tech` | General tech news |
 | `https://techcrunch.com/latest/` | Startups; many navigation links come before the headlines |
