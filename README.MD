@@ -14,18 +14,20 @@ The whole agent is one loop in `agent.py`:
 Details that matter with small models:
 - Only the latest snapshot stays in context; older ones are replaced with a stub.
 - If the model writes its tool call as JSON text instead of a structured call, it is parsed from the text, and common aliases (e.g. `navigate` -> `goto`) are mapped.
+- If a custom task's answer comes back as plain text without a usable `done` result, that text is used as the answer.
 - A repeated action 3 times in a row triggers a nudge.
-- After `done`, each returned link is checked against the last snapshot, and a warning is printed for anything the model could not have seen.
+- Each returned link is checked against the last snapshot, and a warning is printed for anything the model could not have seen.
 
 ## Files
 
 ```text
-agent.py             # The agent loop
+browse               # Command-line wrapper
+agent.py             # The agent loop and HTML output
 Dockerfile           # Python + Chromium (Playwright)
 docker-compose.yml   # Service, host networking for Ollama
 requirements.txt     # playwright, httpx
 .env                 # Configuration
-data/                # Output (results.json)
+data/                # Output (results.html, results.json)
 ```
 
 ## Prerequisites
@@ -58,18 +60,65 @@ Optional:
 ## Run
 
 ```bash
-docker-compose up --build
+./browse                                                      # default task: top Hacker News stories
+./browse "Find the top 5 stories on https://lobste.rs" --max-results 5
+./browse --open                                               # open the HTML page when finished
+./browse --help
 ```
 
-Each step prints the action the model chose and its result. The final answer is saved to `data/results.json` (`raw_result` is the model's output; `parsed` is the JSON if it was valid).
+| Option | Purpose |
+|---|---|
+| `"task"` | What to do, in plain language. Overrides `TASK` |
+| `--max-results N` | Most items to keep. Overrides `MAX_RESULTS` |
+| `--max-steps N` | Step limit. Overrides `MAX_STEPS` |
+| `--open` | Open `data/results.html` when the run succeeds |
+
+`./browse` rebuilds the image when the code changes, then runs the agent in Docker. The first build takes a while because it downloads Chromium. `docker-compose up --build` still works and uses the settings in `.env`.
+
+Each step prints the action the model chose and its result. The final answer is printed and saved to:
+
+- `data/results.html`: a readable page with clickable links.
+- `data/results.json`: `raw_result` is the model's output; `parsed` is the structured result, or `null` if the answer was only text.
+
+Each run overwrites the previous results.
+
+The exit code is 0 if the model gave an answer and 1 if it did not.
 
 Without Compose:
 
 ```bash
 docker run --rm --ipc=host \
   --add-host=host.docker.internal:host-gateway \
-  --env-file .env -v "$(pwd)/data:/data" browser-agents
+  --env-file .env -v "$(pwd)/data:/data" browser-agents "your task"
 ```
+
+## Writing tasks
+
+The task goes to the model as written; no code interprets phrases like "top 5". Being specific helps:
+
+```bash
+./browse "Go to https://arstechnica.com and list the first 5 news stories in page order, using each story's own headline link" --max-results 5 --open
+```
+
+- Set `--max-results` to match the number in the task. It is an upper limit, so the model may still return fewer.
+- On sites with discussion pages, such as Lobsters, add "use each story's title link, not its comments link".
+- Stick to one site per run. Only the latest page stays in context, and links are checked against a single page.
+
+Sites checked in December 2026 (page loading only, except Hacker News and Lobsters, which were run end to end):
+
+| Site | Notes |
+|---|---|
+| `https://news.ycombinator.com` | Default task |
+| `https://lobste.rs` | Community tech links |
+| `https://arstechnica.com` | General tech news |
+| `https://www.theverge.com/tech` | General tech news |
+| `https://techcrunch.com/latest/` | Startups; many navigation links come before the headlines |
+| `https://www.theregister.com` | Enterprise IT and security; long page |
+| `https://www.wired.com/category/business/` | Business of tech |
+| `https://www.infoq.com/news/` | Software engineering; event ads come first |
+| `https://huggingface.co/papers` | AI research papers |
+
+Product Hunt, BleepingComputer, Phoronix, TLDR and Reddit refused the headless browser.
 
 ## Troubleshooting
 

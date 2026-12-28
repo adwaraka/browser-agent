@@ -4,10 +4,13 @@ Observe: turn the live page into a short text snapshot (numbered interactive ele
 Decide:  send task + history + snapshot to the LLM (Ollama native tool calling).
 Act:     execute the one tool call it returned with Playwright.
 """
+import argparse
 import asyncio
 import json
 import os
 import re
+import sys
+from html import escape
 
 import httpx
 from playwright.async_api import Page, async_playwright
@@ -18,11 +21,17 @@ NUM_CTX = int(os.getenv("NUM_CTX", "16384"))
 MAX_STEPS = int(os.getenv("MAX_STEPS", "15"))
 MAX_RESULTS = int(os.getenv("MAX_RESULTS", "10"))
 
-TASK = os.getenv(
-    "TASK",
-    f"Go to https://news.ycombinator.com and find the top {MAX_RESULTS} stories in order. "
-    f"Then call done with a JSON array of {MAX_RESULTS} objects, each with the keys "
-    '"headline" and "link". Use each story\'s own title link, not its comments link.',
+DATA_DIR = "/data"
+
+DEFAULT_TASK = (
+    "Go to https://news.ycombinator.com and find the top {n} stories in order. "
+    "Then call done with a JSON array of {n} objects, each with the keys "
+    '"headline" and "link". Use each story\'s own title link, not its comments link.'
+)
+# Added to custom tasks so the answer can be parsed and rendered.
+FORMAT_HINT = (
+    "If the answer is a list, call done with a JSON array of at most {n} objects "
+    '(use the keys "headline" and "link" for links). Otherwise call done with plain text.'
 )
 
 SYSTEM_PROMPT = (
@@ -211,8 +220,13 @@ def extract_tool_call(msg: dict) -> tuple[str, dict] | None:
             return None
         if not isinstance(obj, dict):
             return None
-        name = obj.get("name")
-        args = obj.get("arguments") or obj.get("parameters") or {}
+        # Also accept the form: goto {"url": "..."}
+        prefix = text[: m.start()].strip().lower()
+        if prefix in VALID_TOOLS or prefix in ALIASES:
+            name, args = prefix, obj
+        else:
+            name = obj.get("name")
+            args = obj.get("arguments") or obj.get("parameters") or {}
 
     if not name:
         return None
@@ -232,29 +246,43 @@ def shrink_old_observations(messages: list[dict]) -> None:
             m["content"] = m["content"].split("\n\n--- PAGE ---\n")[0] + " [old snapshot omitted]"
 
 
-async def main() -> None:
+async def main(custom_task: str | None, max_results: int, max_steps: int) -> bool:
+    """Run the agent loop. Returns True if the model produced an answer."""
+    is_default = not custom_task
+    task = custom_task or DEFAULT_TASK.format(n=max_results)
+    prompt = task if is_default else f"{task}\n{FORMAT_HINT.format(n=max_results)}"
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Task: {TASK}\n\nThe browser is currently on a blank page, so start with goto."},
+        {"role": "user", "content": f"Task: {prompt}\n\nThe browser is currently on a blank page, so start with goto."},
     ]
     recent: list[str] = []
     result = None
     last_snapshot = ""
+    # Small models sometimes write the answer as plain text instead of calling done.
+    # Keep the first such reply (and the page it came from) in case done never has a result.
+    text_answer = None
+    text_snapshot = ""
 
     async with async_playwright() as pw, httpx.AsyncClient() as client:
         browser = await pw.chromium.launch(headless=True)
         page = await browser.new_page()
         try:
-            for step in range(1, MAX_STEPS + 1):
+            for step in range(1, max_steps + 1):
                 msg = await decide(client, messages)
                 messages.append(msg)
                 call = extract_tool_call(msg)
+                if call is None and text_answer and (msg.get("content") or "").strip().lower() == "done":
+                    call = ("done", {})
                 if call is None:
                     print(f"[{step}] no usable tool call: {msg.get('content', '')[:200]!r}")
+                    content = (msg.get("content") or "").strip()
+                    if not is_default and last_snapshot and content and text_answer is None:
+                        text_answer, text_snapshot = content, last_snapshot
                     messages.append(
                         {
                             "role": "user",
                             "content": f"Reply with exactly one tool call. Valid tools: {', '.join(VALID_TOOLS)}. "
+                            f"If you have the final answer, call done with it as the result. "
                             f"The browser is currently on: {page.url}",
                         }
                     )
@@ -293,37 +321,171 @@ async def main() -> None:
                     }
                 )
             else:
-                print(f"Hit MAX_STEPS={MAX_STEPS} without done().")
+                print(f"Hit the step limit ({max_steps}) without done().")
         finally:
             await browser.close()
 
-    os.makedirs("/data", exist_ok=True)
+    if result in (None, "", [], {}) and text_answer:
+        print("Using the model's earlier plain-text answer.")
+        result, last_snapshot = text_answer, text_snapshot
+    return save_results(task, result, last_snapshot, max_results, is_default)
+
+
+def extract_stories(text: str) -> list[dict] | None:
+    """Find {"headline": ..., "link": ...} objects embedded in plain text, e.g. one per numbered line."""
+    decoder = json.JSONDecoder()
+    found, pos = [], text.find("{")
+    while pos != -1:
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            end = pos + 1
+        else:
+            if {"headline", "link"} <= set(obj):
+                found.append(obj)
+        pos = text.find("{", end)
+    return found or None
+
+
+def save_results(task: str, result, last_snapshot: str, max_results: int, is_default: bool) -> bool:
+    """Parse, trim and check the answer, then write results.json and results.html."""
     # The model may hand back a JSON string or an already-structured list/dict.
     if isinstance(result, str):
         try:
             parsed = json.loads(result)
         except json.JSONDecodeError:
-            parsed = None
+            parsed = extract_stories(result)
     else:
         parsed = result
 
-    # The prompt asks for MAX_RESULTS items, but small models often overshoot, so enforce it here.
-    if isinstance(parsed, list) and len(parsed) > MAX_RESULTS:
-        print(f"Model returned {len(parsed)} items; keeping the first {MAX_RESULTS}.")
-        parsed = parsed[:MAX_RESULTS]
+    # The prompt asks for max_results items, but small models often overshoot, so enforce it here.
+    if isinstance(parsed, list) and len(parsed) > max_results:
+        print(f"Model returned {len(parsed)} items; keeping the first {max_results}.")
+        parsed = parsed[:max_results]
 
     # Grounding check: every link should appear in the last page snapshot the model saw.
+    # Only the default task requires links; custom tasks may return items without them.
     if isinstance(parsed, list):
         for item in parsed:
             link = item.get("link") if isinstance(item, dict) else None
-            if not link or link[:120] not in last_snapshot:
+            if not link and not is_default:
+                continue
+            if not link or str(link)[:120] not in last_snapshot:
                 print(f"WARNING: not in last snapshot (possible hallucination): {item}")
 
-    with open("/data/results.json", "w", encoding="utf-8") as f:
-        json.dump({"task": TASK, "parsed": parsed}, f, indent=2, ensure_ascii=False)
-    # print(f"Final result: {result}")
-    print("Saved to /data/results.json")
+    elif parsed is None and isinstance(result, str):
+        for url in re.findall(r"https?://[^\s)>\]\"']+", result):
+            if url.rstrip(".,;:")[:120] not in last_snapshot:
+                print(f"WARNING: not in last snapshot (possible hallucination): {url}")
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(f"{DATA_DIR}/results.json", "w", encoding="utf-8") as f:
+        json.dump({"task": task, "raw_result": result, "parsed": parsed}, f, indent=2, ensure_ascii=False)
+    with open(f"{DATA_DIR}/results.html", "w", encoding="utf-8") as f:
+        f.write(render_html(task, result if parsed is None else parsed))
+
+    if result in (None, ""):
+        print("\nNo result.")
+    else:
+        print("\nResult:")
+        print(result if parsed is None else json.dumps(parsed, indent=2, ensure_ascii=False))
+    print("\nSaved to data/results.html and data/results.json")
+    return result not in (None, "")
+
+
+def linkify(text: str) -> str:
+    """Escape plain text, making Markdown links and bare http(s) URLs clickable."""
+    out, pos = [], 0
+    for m in re.finditer(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)|https?://[^\s<>\"')\]}]+", text):
+        url, tail = m.group(2), ""
+        if url is None:
+            url = m.group(0).rstrip(".,;:!?")
+            tail = m.group(0)[len(url):]
+        out.append(f'{escape(text[pos:m.start()])}<a href="{escape(url)}">{escape(m.group(1) or url)}</a>{escape(tail)}')
+        pos = m.end()
+    return "".join(out) + escape(text[pos:])
+
+
+def render_value(value) -> str:
+    """One value as HTML. Everything is escaped, and only http(s) URLs become links."""
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
+    text = escape(str(value))
+    if re.fullmatch(r"https?://\S+", str(value)):
+        return f'<a href="{text}">{text}</a>'
+    return text
+
+
+def render_html(task: str, data) -> str:
+    """Turn the answer into a standalone page: story list, table, plain list or text."""
+    if data in (None, "", [], {}):
+        body = "<p>No result.</p>"
+    elif isinstance(data, list) and all(isinstance(i, dict) and set(i) == {"headline", "link"} for i in data):
+        rows = []
+        for item in data:
+            title, link = escape(str(item["headline"])), str(item["link"])
+            if re.fullmatch(r"https?://\S+", link):
+                title = f'<a href="{escape(link)}">{title}</a>'
+            rows.append(f"<li>{title}<br><small>{escape(link)}</small></li>")
+        body = f"<ol>{''.join(rows)}</ol>"
+    elif isinstance(data, list) and all(isinstance(i, dict) for i in data):
+        keys = list(dict.fromkeys(k for item in data for k in item))
+        head = "".join(f"<th>{escape(str(k))}</th>" for k in keys)
+        rows = "".join(
+            "<tr>" + "".join(f"<td>{render_value(item.get(k, ''))}</td>" for k in keys) + "</tr>" for item in data
+        )
+        body = f"<table><tr>{head}</tr>{rows}</table>"
+    elif isinstance(data, list):
+        body = f"<ol>{''.join(f'<li>{render_value(i)}</li>' for i in data)}</ol>"
+    elif isinstance(data, dict):
+        rows = "".join(f"<tr><th>{escape(str(k))}</th><td>{render_value(v)}</td></tr>" for k, v in data.items())
+        body = f"<table>{rows}</table>"
+    else:
+        body = f"<pre>{linkify(str(data))}</pre>"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser agent results</title>
+<style>
+:root {{ color-scheme: light dark; }}
+body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; overflow-wrap: anywhere; }}
+li {{ margin-bottom: .75rem; }}
+small {{ opacity: .7; }}
+table {{ border-collapse: collapse; width: 100%; }}
+th, td {{ border: 1px solid #8886; padding: .5rem; text-align: left; vertical-align: top; }}
+pre {{ font: inherit; white-space: pre-wrap; }}
+</style>
+</head>
+<body>
+<h1>Browser agent results</h1>
+<p><strong>Task:</strong> {escape(task)}</p>
+{body}
+</body>
+</html>
+"""
+
+
+def positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="browse", description="Run a browser task with a local LLM.")
+    p.add_argument("task", nargs="?", help="what to do, in plain language (default: TASK, or top Hacker News stories)")
+    p.add_argument("--max-results", type=positive_int, default=MAX_RESULTS, help="most items to keep (default: %(default)s)")
+    p.add_argument("--max-steps", type=positive_int, default=MAX_STEPS, help="step limit (default: %(default)s)")
+    # Handled by the ./browse wrapper on the host; listed here so it shows up in --help.
+    p.add_argument("--open", action="store_true", help="open the HTML results when finished (./browse only)")
+    return p.parse_args()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli = parse_args()
+    ok = asyncio.run(main(cli.task or os.getenv("TASK"), cli.max_results, cli.max_steps))
+    sys.exit(0 if ok else 1)
