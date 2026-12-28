@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run the browser agent in Docker: ./browse "your task" [--max-results N] [--max-steps N] [--open]
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+open_page=false
+for arg in "$@"; do
+  if [[ "$arg" == "--open" ]]; then open_page=true; fi
+  if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then help=true; fi
+done
+
+docker-compose build --quiet
+docker-compose run --rm browser-agents "$@"
+
+if [[ "$open_page" == true && "${help:-false}" == false ]]; then
+  if command -v open >/dev/null; then open data/results.html; else xdg-open data/results.html; fi
+fi

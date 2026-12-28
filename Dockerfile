@@ -10,4 +10,4 @@ RUN /usr/local/bin/python -m pip install --no-cache-dir -r requirements.txt && \
 
 COPY agent.py .
 
-CMD ["/usr/local/bin/python", "agent.py"]
+ENTRYPOINT ["/usr/local/bin/python", "agent.py"]
