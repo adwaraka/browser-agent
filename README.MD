@@ -11,12 +11,14 @@ The whole agent is one loop in `agent.py`:
 3. **Act:** the chosen tool runs in Playwright. Errors are fed back to the model as text.
 4. Repeat until the model calls `done` or `MAX_STEPS` is reached.
 
+**Story lists work differently.** Small models are bad at copying out long headlines and URLs, so for tasks like "find the top 10 stories" the model only opens the page and picks which *group* of links holds the stories. The code groups links by their HTML markup, then takes the first N headlines and URLs straight from the page. Other tasks, including those asking for summaries, points or authors, use the loop above, and the model writes the answer.
+
 Details that matter with small models:
 - Only the latest snapshot stays in context; older ones are replaced with a stub.
 - If the model writes its tool call as JSON text instead of a structured call, it is parsed from the text, and common aliases (e.g. `navigate` -> `goto`) are mapped.
 - If a custom task's answer comes back as plain text without a usable `done` result, that text is used as the answer.
 - A repeated action 3 times in a row triggers a nudge.
-- Each returned link is checked against the last snapshot, and a warning is printed for anything the model could not have seen.
+- Outside story lists, each returned link is checked against the last snapshot, and a warning is printed for anything the model could not have seen.
 
 ## Files
 
@@ -52,7 +54,7 @@ Optional:
 |---|---|---|
 | `NUM_CTX` | `16384` | Context window passed to Ollama |
 | `MAX_STEPS` | `15` | Step limit before giving up |
-| `MAX_RESULTS` | `10` | Number of stories the default task asks for. For a custom `TASK`, it only trims longer lists |
+| `MAX_RESULTS` | `10` | Number of stories when the task doesn't give one |
 | `TASK` | Top `MAX_RESULTS` HN stories | Natural-language task for the agent |
 
 `OLLAMA_HOST` is the plain server address, with no `/v1`.
@@ -69,7 +71,7 @@ The agent also checks this at startup and tells you what to fix. Then:
 
 ```bash
 ./browse                                                      # default task: top Hacker News stories
-./browse "Find the top 5 stories on https://lobste.rs" --max-results 5
+./browse "Find the top 5 stories on https://lobste.rs"
 ./browse --open                                               # open the HTML page when finished
 ./browse --help
 ```
@@ -77,7 +79,7 @@ The agent also checks this at startup and tells you what to fix. Then:
 | Option | Purpose |
 |---|---|
 | `"task"` | What to do, in plain language. Overrides `TASK` |
-| `--max-results N` | Most items to keep. Overrides `MAX_RESULTS` |
+| `--max-results N` | Optional cap on the number of items. Not needed if the task gives a number |
 | `--max-steps N` | Step limit. Overrides `MAX_STEPS` |
 | `--open` | Open `data/results.html` when the run succeeds |
 
@@ -102,28 +104,23 @@ docker run --rm --ipc=host \
 
 ## Writing tasks
 
-The task goes to the model as written; no code interprets phrases like "top 5". Being specific helps:
+For a list of stories, give the number and the page:
 
 ```bash
-./browse "Go to https://arstechnica.com and list the first 5 news stories in page order, using each story's own headline link" --max-results 5 --open
+./browse "Find the top 10 stories on https://arstechnica.com" --open
 ```
 
-- **Put the number you want in the task.** `--max-results` (default 10) only trims extra items and isn't sent to the model for custom tasks. Raise it only when you ask for more than 10:
-  ```bash
-  ./browse "Find the top 15 stories on https://slashdot.org" --max-results 15
-  ```
-- On sites with discussion pages, such as Lobsters, add "use each story's title link, not its comments link".
+- "Top" means first in page order; stories aren't compared by score or date.
+- If fewer stories are found than you asked for, the terminal and the HTML page say so.
 - Stick to one site per run. Only the latest page stays in context, and links are checked against a single page.
 
-Known limits, mostly from using a small model:
+Known limits:
 
-- It may return fewer stories than you asked for, or pick different ones or a different order from the page. Nothing checks that they are really the "top" stories.
-- It may choose a comments page instead of the article.
-- Its answer format varies. The code turns common formats into a list and looks up missing links on the page by headline; anything else is shown as text.
+- On pages with several story sections or unusual markup, such as The Verge, the wrong group may be picked or the order may not match the page.
+- Only stories already on the page are found; it doesn't open further pages to reach the number you asked for.
+- For other tasks, the model writes the answer itself, so check it.
 
-A different model may do better; set `OLLAMA_MODEL` in `.env`.
-
-Sites checked in December 2026 (page loading only, except Hacker News, Lobsters and Slashdot, which were run end to end):
+Sites checked in December 2026 (the first four matched the site's own top 10; the others were checked by eye):
 
 | Site | Notes |
 |---|---|
@@ -131,12 +128,10 @@ Sites checked in December 2026 (page loading only, except Hacker News, Lobsters 
 | `https://lobste.rs` | Community tech links |
 | `https://slashdot.org` | Community tech news |
 | `https://arstechnica.com` | General tech news |
-| `https://www.theverge.com/tech` | General tech news |
+| `https://www.theverge.com/tech` | General tech news; less reliable, mixes page sections |
 | `https://techcrunch.com/latest/` | Startups; many navigation links come before the headlines |
 | `https://www.theregister.com` | Enterprise IT and security; long page |
-| `https://www.wired.com/category/business/` | Business of tech |
 | `https://www.infoq.com/news/` | Software engineering; event ads come first |
-| `https://huggingface.co/papers` | AI research papers |
 
 Product Hunt, BleepingComputer, Phoronix, TLDR and Reddit refused the headless browser.
 
